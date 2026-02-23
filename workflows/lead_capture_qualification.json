@@ -1,0 +1,220 @@
+{
+  "name": "Lead Capture & Qualification (Public Demo)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-capture",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        300,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "functionCode": "// Normalize and validate incoming lead payload\nconst body = $json.body || $json;\nconst name = (body.name || '').toString().trim();\nconst email = (body.email || '').toString().trim().toLowerCase();\nconst company = (body.company || '').toString().trim();\nconst message = (body.message || '').toString().trim();\nconst source = (body.source || 'website_form').toString().trim();\n\nconst emailRe = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/;\nif (!emailRe.test(email)) {\n  throw new Error('Invalid email');\n}\n\nreturn [{\n  json: { name, email, company, message, source }\n}];\n"
+      },
+      "name": "Normalize + Validate",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        520,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "functionCode": "// Simple public-safe qualification scoring\nconst lead = $json;\nlet score = 0;\n\nif (lead.company && lead.company.length >= 2) score += 2;\nif (lead.message && lead.message.length > 40) score += 2;\n\nconst domain = (lead.email.split('@')[1] || '').toLowerCase();\nconst freeDomains = new Set(['gmail.com','yahoo.com','outlook.com','hotmail.com','icloud.com','proton.me','protonmail.com']);\nif (domain && !freeDomains.has(domain)) score += 2;\n\nif ((lead.source || '').toLowerCase() === 'website_form') score += 1;\n\nconst qualified = score >= 5;\n\nreturn [{\n  json: { ...lead, score, qualified }\n}];\n"
+      },
+      "name": "Score Lead",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        740,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO leads (name, email, company, message, source, score, qualified)\nVALUES ({{$json.name}}, {{$json.email}}, {{$json.company}}, {{$json.message}}, {{$json.source}}, {{$json.score}}, {{$json.qualified}})\nRETURNING id;\n"
+      },
+      "name": "Store in Postgres",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [
+        980,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_CREDENTIAL_ID",
+          "name": "Postgres (docker)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "={{$env.MOCK_CRM_BASE_URL || 'http://localhost:9000'}}/crm/leads",
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"name\": $json.name,\n  \"email\": $json.email,\n  \"company\": $json.company,\n  \"message\": $json.message,\n  \"source\": $json.source,\n  \"score\": $json.score,\n  \"qualified\": $json.qualified\n}",
+        "options": {}
+      },
+      "name": "Create CRM Lead (Mock API)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        1210,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE leads\nSET crm_id = {{$json.id}}\nWHERE email = {{$node[\"Score Lead\"].json[\"email\"]}}\nRETURNING id;\n"
+      },
+      "name": "Update Lead with CRM ID",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "POSTGRES_CREDENTIAL_ID",
+          "name": "Postgres (docker)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{$env.SMTP_FROM || 'hello@example.com'}}",
+        "toEmail": "={{$node['Score Lead'].json['email']}}",
+        "subject": "Thanks \u2014 we received your request",
+        "text": "={{`Hi ${$node['Score Lead'].json['name'] || ''},\\n\\nThanks for reaching out. We received your request and will get back to you shortly.\\n\\nRegards,\\nSupport team`}}",
+        "options": {}
+      },
+      "name": "Send Email (SMTP)",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        300
+      ],
+      "credentials": {
+        "smtp": {
+          "id": "SMTP_CREDENTIAL_ID",
+          "name": "SMTP (Mailhog)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\": true, \"qualified\": $node['Score Lead'].json.qualified, \"score\": $node['Score Lead'].json.score}",
+        "options": {}
+      },
+      "name": "Webhook Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        1900,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize + Validate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize + Validate": {
+      "main": [
+        [
+          {
+            "node": "Score Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score Lead": {
+      "main": [
+        [
+          {
+            "node": "Store in Postgres",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store in Postgres": {
+      "main": [
+        [
+          {
+            "node": "Create CRM Lead (Mock API)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create CRM Lead (Mock API)": {
+      "main": [
+        [
+          {
+            "node": "Update Lead with CRM ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Lead with CRM ID": {
+      "main": [
+        [
+          {
+            "node": "Send Email (SMTP)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Email (SMTP)": {
+      "main": [
+        [
+          {
+            "node": "Webhook Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionTimeout": 3600
+  },
+  "versionId": "public-demo-1",
+  "id": "1"
+}
